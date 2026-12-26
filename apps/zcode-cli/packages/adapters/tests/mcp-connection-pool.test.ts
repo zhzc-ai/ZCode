@@ -817,3 +817,205 @@ function createSnapshotAdapter(serverName: string, gate?: Promise<void>): McpPor
         : {},
   };
 }
+
+// 被租约持有的连接的空闲回收：租约被上层 record 驻留策略拖住时，stdio server 进程
+// 不再无限期存活；pool 回收后目录保持可见，执行路径按需透明重连。
+describe("MCP connection pool leased-idle eviction", () => {
+  const idleOptions = { leasedIdleTimeoutMs: 20, leasedIdleSweepMs: 10 };
+  const idle = async (ms = 160) => await new Promise((resolve) => setTimeout(resolve, ms));
+  const config: McpServerConfig = { type: "stdio", command: "fixture" };
+
+  const poolWithAdapters = (adapters: McpPort[]) =>
+    createMcpConnectionPool({
+      createAdapter: ({ serverName }) => {
+        const adapter = createFakeAdapter(serverName);
+        adapters.push(adapter);
+        return adapter;
+      },
+      idleGraceMs: 0,
+      ...idleOptions,
+    });
+
+  it("evicts an idle leased connection and transparently reconnects on the next call", async () => {
+    const adapters: McpPort[] = [];
+    const pool = poolWithAdapters(adapters);
+    const session = pool.acquireLease({ sessionId: "session-a" });
+    await session.connectServer("fixture", config);
+    expect(adapters).toHaveLength(1);
+
+    await idle();
+    // 空闲回收：旧连接被关闭（stdio 进程树随 adapter.close 收割）。
+    expect(adapters[0]?.close).toHaveBeenCalled();
+    expect(pool.stats().activeConnections).toBe(0);
+
+    // 回收立即生效后的被动路径：目录按「连接中」保住，不重新派生进程。
+    const catalog = session.getToolSnapshot();
+    expect(catalog.fixture?.status.status).toBe("connecting");
+    expect(adapters).toHaveLength(1);
+    expect(adapters[0]?.close).toHaveBeenCalledTimes(1);
+    expect(await session.waitForServer("fixture", {})).toEqual({ timedOut: false });
+    expect(adapters).toHaveLength(1);
+
+    // 执行路径：下一次调用按同一配置透明重连，新 adapter 提供结果。
+    const result = await session.callTool({ serverName: "fixture", toolName: "ping" });
+    expect(result).toMatchObject({ content: [{ text: "ok" }] });
+    expect(adapters).toHaveLength(2);
+    expect(adapters[1]?.connectServer).toHaveBeenCalled();
+    expect(adapters[1]?.callTool).toHaveBeenCalled();
+
+    // 执行刷新空闲计时：刚重连的连接不会被立即回收。
+    expect(adapters[1]?.close).not.toHaveBeenCalled();
+    // 空闲上限对重连后的连接同样生效：再次闲置即再次回收，进程数始终有界。
+    await idle();
+    expect(adapters[1]?.close).toHaveBeenCalledTimes(1);
+
+    await session.close();
+    await pool.close();
+  });
+
+  it("reconnects an evicted server through waitForServer only when reconnect is requested", async () => {
+    const adapters: McpPort[] = [];
+    const pool = poolWithAdapters(adapters);
+    const session = pool.acquireLease({ sessionId: "session-a" });
+    await session.connectServer("fixture", config);
+    await idle();
+    expect(adapters[0]?.close).toHaveBeenCalled();
+
+    await expect(session.waitForServer("fixture", { reconnect: true })).resolves.toEqual({
+      timedOut: false,
+    });
+    expect(adapters).toHaveLength(2);
+
+    await session.close();
+    await pool.close();
+  });
+
+  it("does not evict a connection while a tool call is in flight", async () => {
+    const release = Promise.withResolvers<void>();
+    const adapter = createFakeAdapter("fixture");
+    adapter.callTool = vi.fn(async () => {
+      await release.promise;
+      return { content: [{ text: "ok", type: "text" }] };
+    });
+    const pool = createMcpConnectionPool({
+      createAdapter: () => adapter,
+      idleGraceMs: 0,
+      ...idleOptions,
+    });
+    const session = pool.acquireLease({ sessionId: "session-a" });
+    await session.connectServer("fixture", config);
+    const pending = session.callTool({ serverName: "fixture", toolName: "slow" });
+    await idle();
+    // 执行中的连接不算空闲：既不关闭，也不换新连接。
+    expect(adapter.close).not.toHaveBeenCalled();
+    expect(pool.stats().activeConnections).toBe(1);
+
+    release.resolve();
+    await pending;
+    // 完成即刷新空闲计时：调用刚结束时连接仍在。
+    expect(adapter.close).not.toHaveBeenCalled();
+    expect(pool.stats().activeConnections).toBe(1);
+    // 空闲上限在执行完成后照常生效。
+    await idle();
+    expect(adapter.close).toHaveBeenCalledTimes(1);
+
+    await session.close();
+    await pool.close();
+  });
+
+  it("keeps an evicted server evicted across snapshot polls instead of respawning it", async () => {
+    const adapters: McpPort[] = [];
+    const pool = poolWithAdapters(adapters);
+    const session = pool.acquireLease({ sessionId: "session-a" });
+    await session.connectServer("fixture", config);
+    await idle();
+    expect(adapters).toHaveLength(1);
+    expect(adapters[0]?.close).toHaveBeenCalledTimes(1);
+
+    // 回收事件会触发快照通知（publishCatalog → getToolSnapshot / status）；
+    // 被动读取不得把刚回收的连接拉起来，否则空闲上限形同虚设。
+    for (let index = 0; index < 3; index += 1) {
+      session.getToolSnapshot();
+      await session.status();
+      await session.listTools();
+    }
+    await idle();
+    expect(adapters).toHaveLength(1);
+    expect(adapters[0]?.close).toHaveBeenCalledTimes(1);
+    expect(pool.stats().activeConnections).toBe(0);
+
+    await session.close();
+    await pool.close();
+  });
+
+  it("never auto-reconnects a server the user explicitly disconnected", async () => {
+    const adapters: McpPort[] = [];
+    const pool = poolWithAdapters(adapters);
+    const session = pool.acquireLease({ sessionId: "session-a" });
+    await session.connectServer("fixture", config);
+    await session.disconnectServer("fixture");
+    await idle();
+
+    // 显式断开是用户意图：不合成「连接中」目录，不自动重连，执行直接按不可用拒绝。
+    expect(session.getToolSnapshot().fixture).toBeUndefined();
+    expect((await session.status()).fixture).toBeUndefined();
+    expect(adapters).toHaveLength(1);
+    await expect(session.waitForServer("fixture", { reconnect: true })).resolves.toEqual({
+      timedOut: false,
+    });
+    await expect(session.callTool({ serverName: "fixture", toolName: "ping" })).rejects.toThrow(
+      "MCP server is not leased by this session",
+    );
+    expect(adapters).toHaveLength(1);
+
+    // 用户重新连接后恢复可用。
+    await session.connectServer("fixture", config);
+    expect(adapters).toHaveLength(2);
+    await expect(
+      session.callTool({ serverName: "fixture", toolName: "ping" }),
+    ).resolves.toBeDefined();
+
+    await session.close();
+    await pool.close();
+  });
+
+  it("reuses the original connect options when reacquiring a workspace-isolated server", async () => {
+    const created: McpPort[] = [];
+    const pool = createMcpConnectionPool({
+      createAdapter: ({ serverName }) => {
+        const adapter = createFakeAdapter(serverName);
+        created.push(adapter);
+        return adapter;
+      },
+      idleGraceMs: 0,
+      ...idleOptions,
+    });
+    const session = pool.acquireLease({ sessionId: "session-a" });
+    const workspaceConfig: McpServerConfig = {
+      type: "stdio",
+      command: "fixture",
+      isolation: "workspace",
+    };
+    await session.connectServer("fixture", workspaceConfig, {
+      workingDirectory: "/workspace",
+      workspaceIdentity: "local-workspace-a",
+    });
+    await idle();
+    expect(created).toHaveLength(1);
+    expect(created[0]?.close).toHaveBeenCalled();
+
+    // 重连沿用首次连接参数：workspace key 一致，不会派生第二个同 server 进程。
+    await session.callTool({ serverName: "fixture", toolName: "ping" });
+    expect(created).toHaveLength(2);
+    expect(created[1]?.connectServer).toHaveBeenCalledWith(
+      "fixture",
+      expect.objectContaining({ command: "fixture", isolation: "workspace" }),
+      expect.objectContaining({ workingDirectory: "/workspace" }),
+    );
+    await session.callTool({ serverName: "fixture", toolName: "ping" });
+    expect(created).toHaveLength(2);
+
+    await session.close();
+    await pool.close();
+  });
+});
